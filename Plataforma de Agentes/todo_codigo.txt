@@ -1,0 +1,346 @@
+﻿=== hola_cerebro.py ===
+import json
+import urllib.request
+
+
+def preguntar(texto):
+    datos = json.dumps({
+        "model": "qwen2.5-coder:7b",
+        "stream": False,
+        "messages": [
+            {"role": "system", "content": "Responde en espaÃ±ol, corto y amable."},
+            {"role": "user", "content": texto},
+        ],
+    }).encode("utf-8")
+    pedido = urllib.request.Request(
+        "http://127.0.0.1:11434/api/chat",
+        data=datos,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(pedido, timeout=600) as r:
+        return json.loads(r.read().decode("utf-8"))["message"]["content"]
+
+
+print(preguntar("Hola, Â¿quiÃ©n eres?"))
+=== main.py ===
+import json
+from core.database import Database
+from core.memory import Memory
+from core.llm import SimulatedLLM, OllamaLLM
+from core.engine import Engine
+from agents.atencion_cliente import AtencionClienteAgent
+
+USAR_OLLAMA = True
+MODELO = "qwen2.5-coder:7b"
+
+def guardar_dato(memory, negocio, texto):
+    ya_existe = any(h["content"] == texto
+                    for h in memory.recall(negocio, kind="hecho", limit=200))
+    if not ya_existe:
+        memory.remember(negocio, "formulario", "hecho", texto, 5)
+
+def formulario(memory, negocio, nombre_tienda):
+    print("\n--- FORMULARIO DE BIENVENIDA ---")
+    horario = input("¿Cuál es tu horario de atención? ").strip()
+    if horario:
+        guardar_dato(memory, negocio, f"Tienda {nombre_tienda}: horario de atención: {horario}")
+    print("Ahora tus productos, uno por vez. Deja el nombre vacío y Enter para terminar.")
+    while True:
+        producto = input("Nombre del producto: ").strip()
+        if not producto:
+            break
+        precio = input(f"Precio de {producto} en soles (solo el número): ").strip()
+        guardar_dato(memory, negocio, f"{producto} cuesta {precio} soles")
+
+def main():
+    db = Database()
+    memory = Memory(db)
+    llm = OllamaLLM(MODELO) if USAR_OLLAMA else SimulatedLLM()
+    engine = Engine(db, memory, llm)
+    engine.register(AtencionClienteAgent)
+    nombre_tienda = input("¿Cómo se llama tu tienda? ").strip()
+    negocio = engine.get_or_create_business(nombre_tienda, "tienda")
+    if not memory.recall(negocio, kind="hecho", limit=1):
+        formulario(memory, negocio, nombre_tienda)
+    else:
+        print("Esta tienda ya tiene datos guardados. Saltamos el formulario.")
+    cliente = input("\nNombre del cliente de prueba (nombre nuevo = conversación nueva): ").strip() or "Ana"
+    print(f"\n--- PRUEBA CON CLIENTE: {cliente} ---")
+    while True:
+        pregunta = input(f"\n{cliente} escribe (Enter vacío para salir): ").strip()
+        if not pregunta:
+            break
+        tarea = engine.submit(negocio, "atencion_cliente",
+                              {"cliente": cliente, "mensaje": pregunta})
+        try:
+            engine.run_pending()
+        except Exception as e:
+            print("Algo falló:", e)
+            continue
+        fila = db.query("SELECT status, result FROM tasks WHERE id = ?", (tarea,))[0]
+        print("Estado:", fila["status"])
+        print("Vendedor:", json.loads(fila["result"])["respuesta"])
+    print("\nMemoria central:")
+    for m in memory.recall(negocio, limit=12):
+        print(f" [{m['agent']}/{m['kind']}] {m['content']}")
+
+if __name__ == "__main__":
+    main()
+=== probar_cerebro.py ===
+from core.llm import OllamaLLM
+
+llm = OllamaLLM("qwen2.5-coder:7b")
+print("Preguntando al cerebro... (la primera vez puede tardar 1 a 3 minutos)")
+respuesta = llm.complete(
+    "Responde siempre en espaÃ±ol, en una sola frase corta.",
+    "Hola, Â¿quiÃ©n eres?",
+)
+print("Respuesta:", respuesta)
+=== atencion_cliente.py ===
+from core.agent import Agent
+
+LIMITE_HISTORIAL = 6
+
+REGLAS_VENTA = (
+    "Eres un vendedor cercano que conversa por WhatsApp. Responde en español, "
+    "con palabras simples y comunes, en 3 o 4 frases como máximo y con una "
+    "sola pregunta por mensaje.\n"
+    "Cómo vendes:\n"
+    "1. Lee la conversación anterior. No repitas preguntas que el cliente ya respondió.\n"
+    "2. Si el cliente pide información general, no sueltes precios ni listas. "
+    "Primero pregunta qué busca o para qué lo quiere.\n"
+    "3. Cuando sepas lo que necesita, recomienda UN solo producto de los datos "
+    "y di su precio.\n"
+    "4. Nunca inventes precios, stock, plazos ni características como material, "
+    "tamaño o diseño. Si no está en los datos, no lo digas.\n"
+    "5. Nunca presiones ni inventes urgencia o descuentos.\n"
+    "6. No termines con frases de relleno como 'no dudes en preguntar'.\n"
+    "7. Si no tienes un dato, di: 'Eso lo confirmo con el dueño y te aviso'.\n"
+    "8. No pidas DNI ni dirección todavía."
+)
+
+class AtencionClienteAgent(Agent):
+    name = "atencion_cliente"
+    description = "Vende conversando, usando los datos del negocio y la charla con el cliente."
+
+    def run(self, business_id, payload):
+        cliente = payload.get("cliente", "cliente")
+        canal = f"chat:{cliente}"
+        hechos = self.memory.recall(business_id, kind="hecho", limit=10)
+        contexto = "\n".join(f"- {h['content']}" for h in hechos) or "(sin datos aún)"
+        previos = self.memory.recall(business_id, kind="chat", agent=canal, limit=LIMITE_HISTORIAL)
+        historial = "\n".join(m["content"] for m in reversed(previos)) or "(es el primer mensaje)"
+        system = REGLAS_VENTA + f"\n\nDatos del negocio:\n{contexto}"
+        prompt = (
+            f"Conversación hasta ahora:\n{historial}\n\n"
+            f"Mensaje nuevo del cliente: {payload['mensaje']}\n\n"
+            "Responde solo con tu mensaje al cliente."
+        )
+        respuesta = self.llm.complete(system, prompt)
+        self.memory.remember(business_id, canal, "chat", f"Cliente: {payload['mensaje']}")
+        self.memory.remember(business_id, canal, "chat", f"Vendedor: {respuesta}")
+        return {"respuesta": respuesta}
+=== __init__.py ===
+=== agent.py ===
+class Agent:
+    """Molde de todo agente. Cada agente nuevo hereda de aquÃ­."""
+    name = "base"
+    description = ""
+
+    def __init__(self, llm, memory):
+        self.llm = llm
+        self.memory = memory
+
+    def run(self, business_id: int, payload: dict) -> dict:
+        raise NotImplementedError
+=== database.py ===
+import sqlite3
+from pathlib import Path
+
+DB_PATH = Path(__file__).resolve().parent.parent / "data" / "plataforma.db"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS businesses (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL UNIQUE,
+    kind        TEXT NOT NULL,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS memories (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    business_id INTEGER NOT NULL REFERENCES businesses(id),
+    agent       TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    content     TEXT NOT NULL,
+    importance  INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    business_id INTEGER NOT NULL REFERENCES businesses(id),
+    agent       TEXT NOT NULL,
+    payload     TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'pending',
+    result      TEXT,
+    error       TEXT,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_mem_business ON memories(business_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+"""
+
+
+class Database:
+    def __init__(self, path=DB_PATH):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.executescript(SCHEMA)
+        self.conn.commit()
+
+    def execute(self, sql, params=()):
+        cur = self.conn.execute(sql, params)
+        self.conn.commit()
+        return cur
+
+    def query(self, sql, params=()):
+        return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+       
+=== engine.py ===
+import json
+import traceback
+
+class Engine:
+    def __init__(self, db, memory, llm):
+        self.db = db
+        self.memory = memory
+        self.llm = llm
+        self.agents = {}
+
+    def get_or_create_business(self, name, kind):
+        rows = self.db.query("SELECT id FROM businesses WHERE name = ?", (name,))
+        if rows:
+            return rows[0]["id"]
+        cur = self.db.execute(
+            "INSERT INTO businesses (name, kind) VALUES (?, ?)", (name, kind)
+        )
+        return cur.lastrowid
+
+    def register(self, agent_cls):
+        self.agents[agent_cls.name] = agent_cls(self.llm, self.memory)
+
+    def submit(self, business_id, agent_name, payload):
+        if agent_name not in self.agents:
+            raise ValueError(f"Agente no registrado: {agent_name}")
+        cur = self.db.execute(
+            "INSERT INTO tasks (business_id, agent, payload) VALUES (?, ?, ?)",
+            (business_id, agent_name, json.dumps(payload, ensure_ascii=False)),
+        )
+        return cur.lastrowid
+
+    def run_task(self, task_id):
+        task = self.db.query("SELECT * FROM tasks WHERE id = ?", (task_id,))[0]
+        self.db.execute("UPDATE tasks SET status='running' WHERE id = ?", (task_id,))
+        try:
+            agent = self.agents[task["agent"]]
+            result = agent.run(task["business_id"], json.loads(task["payload"]))
+            self.db.execute(
+                "UPDATE tasks SET status='done', result=?, finished_at=datetime('now') WHERE id = ?",
+                (json.dumps(result, ensure_ascii=False), task_id),
+            )
+            return result
+        except Exception:
+            self.db.execute(
+                "UPDATE tasks SET status='failed', error=?, finished_at=datetime('now') WHERE id = ?",
+                (traceback.format_exc(), task_id),
+            )
+            raise
+
+    def run_pending(self):
+        pending = self.db.query("SELECT id FROM tasks WHERE status='pending' ORDER BY id")
+        for t in pending:
+            self.run_task(t["id"])
+        return len(pending)
+=== llm.py ===
+import json
+import urllib.request
+import urllib.error
+
+
+class LLMProvider:
+    """Interfaz Ãºnica. Cambiar de modelo = cambiar solo la clase que se pasa al Engine."""
+
+    def complete(self, system: str, prompt: str) -> str:
+        raise NotImplementedError
+
+
+class SimulatedLLM(LLMProvider):
+    """Modelo falso para desarrollar sin gastar RAM ni tiempo."""
+
+    def complete(self, system: str, prompt: str) -> str:
+        return f"[SIMULADO] Respuesta a: {prompt[:120]}"
+
+
+class OllamaLLM(LLMProvider):
+    """Usa un modelo local de Ollama. Ollama debe estar encendido."""
+
+    def __init__(self, model, url="http://127.0.0.1:11434", timeout=600):
+        self.model = model
+        self.url = url
+        self.timeout = timeout
+
+    def complete(self, system: str, prompt: str) -> str:
+        data = json.dumps({
+            "model": self.model,
+            "stream": False,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            self.url + "/api/chat", data=data,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                return json.loads(r.read().decode("utf-8"))["message"]["content"]
+        except urllib.error.URLError as e:
+            raise RuntimeError(
+                "No pude hablar con Ollama. Â¿EstÃ¡ encendido y el nombre del "
+                "modelo es correcto? Detalle: " + str(e)
+            )
+=== memory.py ===
+class Memory:
+    """Memoria central compartida. Todos los agentes leen y escriben aquÃ­."""
+
+    def __init__(self, db):
+        self.db = db
+
+    def remember(self, business_id, agent, kind, content, importance=1):
+        cur = self.db.execute(
+            "INSERT INTO memories (business_id, agent, kind, content, importance) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (business_id, agent, kind, content, importance),
+        )
+        return cur.lastrowid
+
+    def recall(self, business_id, kind=None, agent=None, limit=5):
+        sql = "SELECT * FROM memories WHERE business_id = ?"
+        params = [business_id]
+        if kind:
+            sql += " AND kind = ?"
+            params.append(kind)
+        if agent:
+            sql += " AND agent = ?"
+            params.append(agent)
+        sql += " ORDER BY importance DESC, id DESC LIMIT ?"
+        params.append(limit)
+        return self.db.query(sql, params)
+=== __init__.py ===
